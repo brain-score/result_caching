@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 import os
 import pickle
+import random
+import time
 import xarray as xr
 from functools import wraps
 from typing import Union
@@ -380,6 +382,43 @@ _S3_MAX_GB_VAR = 'RESULTCACHING_S3_MAX_GB'
 # and that tail is most of the storage bill for a fraction of the benefit.
 _S3_DEFAULT_MAX_GB = 50.0
 
+# An entry replaced while it downloads (parallel jobs of one model read and
+# write the same key) fails the download with an ETag mismatch. The new object
+# is complete, so a fresh download usually succeeds.
+_S3_ETAG_ATTEMPTS = 3
+_S3_ETAG_RETRY_BASE_SECONDS = 1.0
+_S3_ETAG_MISMATCH_TEXT = 'did not match expected ETag'
+
+
+class _S3EntryUnavailable(Exception):
+    """The stored entry kept changing during download; treat it as a miss."""
+
+
+def _is_s3_etag_mismatch(error) -> bool:
+    """Whether a download failed because the object changed under it.
+
+    Two forms count:
+    (a) s3transfer's S3DownloadFailedError whose message has the ETag text.
+        s3transfer raises this message only through that class, so where the
+        class cannot be imported the text alone never counts.
+    (b) a botocore error response with code PreconditionFailed, for a version
+        that does not wrap it.
+    The import is local, so a missing s3transfer never breaks importing this
+    module.
+    """
+    try:
+        from s3transfer.exceptions import S3DownloadFailedError
+    except ImportError:
+        S3DownloadFailedError = None
+    if S3DownloadFailedError is not None and isinstance(error, S3DownloadFailedError) \
+            and _S3_ETAG_MISMATCH_TEXT in str(error):
+        return True
+    response = getattr(error, 'response', None)
+    if isinstance(response, dict):
+        return response.get('Error', {}).get('Code') == 'PreconditionFailed'
+    return False
+
+
 def s3_enabled() -> bool:
     return bool(os.getenv(_S3_BUCKET_VAR, '').strip())
 
@@ -506,7 +545,13 @@ class _XarrayStorage(_DiskStorage):
             stored_result, reduced_call_args = None, call_args
             if is_enabled(function_identifier) and self.is_stored(function_identifier):
                 self._logger.debug(f"Loading from storage: {function_identifier}")
-                stored_result = self.load(function_identifier)
+                try:
+                    stored_result = self.load(function_identifier)
+                except _S3EntryUnavailable:
+                    # Already logged by _s3_load. Fall through as a miss: the
+                    # function runs, or cached-only mode raises NotCachedError.
+                    stored_result = None
+            if stored_result is not None:
                 missing_call_args = self.filter_coords(infile_call_args, stored_result) if not self._sub_fields \
                     else self.filter_coords(infile_call_args, getattr(stored_result, next(iter(vars(stored_result)))))
                 if len(missing_call_args) == 0:
@@ -693,11 +738,42 @@ class _XarrayStorage(_DiskStorage):
         local_path = self._s3_staging_path(function_identifier)
         os.makedirs(os.path.dirname(local_path), exist_ok=True)
         key = self.s3_key(function_identifier)
-        client.download_file(config['bucket'], key, local_path)
-        manifest = self._s3_read_manifest(client, config, key) or {}
-        # Always netCDF here, whatever RESULTCACHING_FORMAT says: a shared cache
-        # has no reason to carry the version-fragile pickle format.
-        return _netcdf_load(local_path, target_class=_resolve_class(manifest.get('class')))
+        try:
+            self._s3_download(client, config['bucket'], key, local_path)
+            manifest = self._s3_read_manifest(client, config, key) or {}
+            # Always netCDF here, whatever RESULTCACHING_FORMAT says: a shared cache
+            # has no reason to carry the version-fragile pickle format.
+            return _netcdf_load(local_path, target_class=_resolve_class(manifest.get('class')))
+        except BaseException:
+            # Never leave a partial download behind for a later read.
+            if os.path.isfile(local_path):
+                os.remove(local_path)
+            raise
+
+    def _s3_download(self, client, bucket, key, local_path):
+        """download_file, repeated while the object changes under it.
+
+        Each attempt is a new download_file call, which reads the object's
+        current ETag again. Only the ETag mismatch is repeated; every other
+        error propagates unchanged on its first occurrence.
+        """
+        for attempt in range(1, _S3_ETAG_ATTEMPTS + 1):
+            try:
+                client.download_file(bucket, key, local_path)
+                return
+            except Exception as error:
+                if not _is_s3_etag_mismatch(error):
+                    raise
+                if attempt == _S3_ETAG_ATTEMPTS:
+                    self._logger.warning(
+                        "s3://%s/%s changed during download on all %d attempts; "
+                        "treating it as not cached", bucket, key, _S3_ETAG_ATTEMPTS)
+                    raise _S3EntryUnavailable(f"s3://{bucket}/{key}") from error
+                self._logger.debug("s3://%s/%s changed during download (attempt %d of %d); "
+                                   "retrying", bucket, key, attempt, _S3_ETAG_ATTEMPTS)
+                if os.path.isfile(local_path):
+                    os.remove(local_path)
+                time.sleep(_S3_ETAG_RETRY_BASE_SECONDS * attempt * (0.5 + random.random()))
 
     def _s3_save(self, result, function_identifier):
         client = _s3_client()

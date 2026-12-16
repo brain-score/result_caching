@@ -9,6 +9,7 @@ none of which needs a network.
 """
 import json
 import os
+import time
 
 import numpy as np
 import pytest
@@ -259,3 +260,161 @@ class TestSizeCap:
         compute(identifier='alexnet', layers=['fc'])
         assert [k for k in s3.upload_calls if k.endswith('.nc')], \
             "a small assembly must be under the default cap"
+
+
+try:
+    from s3transfer.exceptions import S3DownloadFailedError
+except ImportError:  # s3transfer absent: it cannot raise this error at all
+    S3DownloadFailedError = None
+
+
+def _etag_mismatch(key):
+    """The error s3transfer raises when the object changes mid-download."""
+    if S3DownloadFailedError is None:
+        pytest.skip('s3transfer is not installed')
+    return S3DownloadFailedError(
+        f'Contents of stored object "{key}" in bucket "test-bucket" '
+        f'did not match expected ETag.')
+
+
+class TestObjectReplacedDuringDownload:
+    """Parallel jobs of one model read and write the same key, so an entry can
+    be replaced while another job downloads it (build 232, Marques2020)."""
+
+    @pytest.fixture(autouse=True)
+    def no_wait(self, monkeypatch):
+        self.sleeps = []
+        monkeypatch.setattr(time, 'sleep', self.sleeps.append)
+
+    def _fail_downloads(self, s3, errors, partial=b'partial bytes'):
+        """Make the next len(errors) downloads write a partial file and raise."""
+        real_download = s3.download_file
+        attempts = []
+
+        def download_file(bucket, key, local_path):
+            attempts.append(key)
+            if errors:
+                with open(local_path, 'wb') as f:
+                    f.write(partial)
+                raise errors.pop(0)(key)
+            return real_download(bucket, key, local_path)
+
+        s3.download_file = download_file
+        return attempts
+
+    def _staging_leftovers(self, tmp_path):
+        staging = tmp_path / '_s3_staging'
+        return [p for p in staging.rglob('*') if p.is_file()] if staging.exists() else []
+
+    def test_mismatch_then_success_hits(self, s3, caplog):
+        compute, calls = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+        attempts = self._fail_downloads(s3, [_etag_mismatch])
+        with caplog.at_level('INFO', logger='result_caching'):
+            result = compute(identifier='alexnet', layers=['fc'])
+        assert calls['n'] == 1, "the second attempt must be served from S3"
+        assert len(attempts) == 2
+        assert len(self.sleeps) == 1 and self.sleeps[0] > 0
+        np.testing.assert_array_equal(np.asarray(result), np.asarray(_assembly()))
+        assert 'RESULTCACHING outcome=hit' in caplog.text
+
+    def test_mismatch_on_every_attempt_recomputes(self, s3, tmp_path, caplog):
+        compute, calls = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+        attempts = self._fail_downloads(s3, [_etag_mismatch] * 3)
+        with caplog.at_level('INFO', logger='result_caching'):
+            result = compute(identifier='alexnet', layers=['fc'])
+        assert len(attempts) == 3, "three attempts in total"
+        assert calls['n'] == 2, "after three mismatches the function must run"
+        np.testing.assert_array_equal(np.asarray(result), np.asarray(_assembly()))
+        warnings = [r for r in caplog.records if r.levelname == 'WARNING']
+        assert len(warnings) == 1 and 'changed during download' in warnings[0].getMessage()
+        assert 'RESULTCACHING outcome=miss' in caplog.text
+        assert self._staging_leftovers(tmp_path) == []
+
+    def test_other_error_is_raised_on_the_first_attempt(self, s3, tmp_path):
+        compute, calls = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+
+        def access_denied(key):
+            return PermissionError(f'AccessDenied {key}')
+
+        attempts = self._fail_downloads(s3, [access_denied])
+        with pytest.raises(PermissionError):
+            compute(identifier='alexnet', layers=['fc'])
+        assert len(attempts) == 1, "only the ETag mismatch is retried"
+        assert self.sleeps == []
+        assert calls['n'] == 1
+        assert self._staging_leftovers(tmp_path) == []
+
+    @pytest.mark.parametrize('class_available', [True, False])
+    def test_similar_message_from_another_type_is_not_retried(self, s3, monkeypatch, class_available):
+        """The message alone never counts, with or without the s3transfer class."""
+        if class_available:
+            pytest.importorskip('s3transfer')
+        else:
+            import sys
+            # A None entry makes `from s3transfer.exceptions import ...` raise ImportError.
+            monkeypatch.setitem(sys.modules, 's3transfer.exceptions', None)
+        compute, _ = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+
+        def lookalike(key):
+            return RuntimeError('did not match expected ETag')
+
+        attempts = self._fail_downloads(s3, [lookalike])
+        with pytest.raises(RuntimeError):
+            compute(identifier='alexnet', layers=['fc'])
+        assert len(attempts) == 1
+
+    def test_precondition_failed_response_is_retried(self, s3):
+        """A botocore error response with code PreconditionFailed also counts."""
+        compute, calls = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+
+        class FakeClientError(Exception):
+            def __init__(self, key):
+                super().__init__(f'An error occurred (PreconditionFailed) for {key}')
+                self.response = {'Error': {'Code': 'PreconditionFailed'}}
+
+        attempts = self._fail_downloads(s3, [FakeClientError])
+        compute(identifier='alexnet', layers=['fc'])
+        assert len(attempts) == 2, "the second attempt must succeed"
+        assert calls['n'] == 1
+
+    def test_damaged_file_still_raises(self, s3, tmp_path):
+        compute, _ = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+        for (bucket, key) in list(s3.objects):
+            if key.endswith('.nc'):
+                s3.objects[(bucket, key)] = b'not a netcdf file'
+        with pytest.raises(Exception):
+            compute(identifier='alexnet', layers=['fc'])
+        assert self._staging_leftovers(tmp_path) == []
+
+    def test_cached_only_raises_not_cached(self, s3, monkeypatch):
+        compute, calls = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+        monkeypatch.setenv('RESULTCACHING_CACHEDONLY', '1')
+        self._fail_downloads(s3, [_etag_mismatch] * 3)
+        with pytest.raises(result_caching.NotCachedError):
+            compute(identifier='alexnet', layers=['fc'])
+        assert calls['n'] == 1
+
+    def test_staging_file_is_removed_after_a_mismatch(self, s3, tmp_path):
+        compute, _ = _counting_fn()
+        compute(identifier='alexnet', layers=['fc'])
+        staged = []
+        real_download = s3.download_file
+
+        def download_file(bucket, key, local_path):
+            staged.append(os.path.exists(local_path))
+            with open(local_path, 'wb') as f:
+                f.write(b'partial bytes')
+            raise _etag_mismatch(key)
+
+        s3.download_file = download_file
+        compute(identifier='alexnet', layers=['fc'])
+        assert staged == [False, False, False], \
+            "each attempt must start without the previous partial file"
+        assert self._staging_leftovers(tmp_path) == []
