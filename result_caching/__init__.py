@@ -1,5 +1,6 @@
 from collections import defaultdict, OrderedDict
 
+import copy
 import inspect
 import itertools
 import json
@@ -510,6 +511,49 @@ def _manifest_is_usable(storage_path) -> bool:
     return True
 
 
+def _array_coord_scheme(array):
+    """Return a hashable signature of an array's dims, coords, and MultiIndex levels.
+
+    Arrays whose signatures differ cannot be safely passed to ``xr.merge``:
+    different MultiIndex level counts raise (or on newer xarray, different level
+    orders raise AlignmentError, while older xarray silently renames levels to
+    ``<dim>_level_0``, ...).
+    """
+    dims = frozenset(array.dims)
+    coords = set()
+    for name, values in array.coords.items():
+        level_names = getattr(values.variable, 'level_names', None)
+        if name in dims and level_names:
+            for level in level_names:
+                coords.add((level, array.coords[level].dims))
+        else:
+            coords.add((name, values.dims))
+    multiindex_levels = frozenset(
+        (dim, tuple(idx.names))
+        for dim, idx in array.indexes.items()
+        if dim in dims and isinstance(idx, pd.MultiIndex)
+    )
+    return dims, frozenset(coords), multiindex_levels
+
+
+def _format_coord_scheme_diff(scheme_a, scheme_b) -> str:
+    dims_a, coords_a, idx_a = scheme_a
+    dims_b, coords_b, idx_b = scheme_b
+    parts = []
+    if dims_a != dims_b:
+        parts.append(f"dims {sorted(dims_a)} vs {sorted(dims_b)}")
+    if coords_a != coords_b:
+        only_a = sorted(name for name, _ in coords_a - coords_b)
+        only_b = sorted(name for name, _ in coords_b - coords_a)
+        if only_a or only_b:
+            parts.append(f"coords only in first={only_a}, only in second={only_b}")
+        else:
+            parts.append(f"coord dims differ: {sorted(coords_a - coords_b)} vs {sorted(coords_b - coords_a)}")
+    if idx_a != idx_b:
+        parts.append(f"multiindex levels {sorted(idx_a)} vs {sorted(idx_b)}")
+    return "; ".join(parts) or "unknown difference"
+
+
 class _XarrayStorage(_DiskStorage):
     """
     All fields in _combine_fields are combined into one file and loaded lazily
@@ -542,59 +586,197 @@ class _XarrayStorage(_DiskStorage):
                                 for key, value in call_args.items()
                                 if key in self._combine_fields}
             function_identifier = self.get_function_identifier(function, call_args)
-            stored_result, reduced_call_args = None, call_args
-            if is_enabled(function_identifier) and self.is_stored(function_identifier):
+            enabled = is_enabled(function_identifier)
+            stored_result = None
+            if enabled and self.is_stored(function_identifier):
                 self._logger.debug(f"Loading from storage: {function_identifier}")
-                try:
-                    stored_result = self.load(function_identifier)
-                except _S3EntryUnavailable:
-                    # Already logged by _s3_load. Fall through as a miss: the
-                    # function runs, or cached-only mode raises NotCachedError.
-                    stored_result = None
-            if stored_result is not None:
-                missing_call_args = self.filter_coords(infile_call_args, stored_result) if not self._sub_fields \
-                    else self.filter_coords(infile_call_args, getattr(stored_result, next(iter(vars(stored_result)))))
-                if len(missing_call_args) == 0:
-                    # nothing else to run, but still need to filter
-                    log_outcome(self._logger, 'hit', function_identifier)
-                    result = stored_result
-                    reduced_call_args = None
-                else:
-                    # need to run more args
-                    non_variable_call_args = {key: value for key, value in call_args.items()
-                                              if key not in self._combine_fields}
-                    missing_call_args = {self._combine_fields_inverse[key]: self._map_field_values_inverse(key, value)
-                                         for key, value in missing_call_args.items()}
-                    reduced_call_args = {**non_variable_call_args, **missing_call_args}
-                    self._logger.debug(f"Computing missing: {reduced_call_args}")
-                    # values, not keys: missing_call_args has been remapped to
-                    # {outer_arg: values}, so sorted() would report the arg name.
-                    _missing = sorted(str(value) for values in missing_call_args.values()
-                                      for value in np.atleast_1d(values))
-                    log_outcome(self._logger, 'partial', function_identifier,
-                                detail=f" missing={_missing}")
-            if reduced_call_args:
+                stored_result = self._load_entry(function_identifier)
+
+            present_in_primary = []
+            cached_separate = []
+            if stored_result is None:
+                missing_from_primary = self._all_combinations(infile_call_args)
+            else:
+                present_in_primary, missing_from_primary = self._split_present_and_missing_combinations(
+                    infile_call_args, stored_result)
+
+            still_missing = []
+            if enabled and stored_result is not None and missing_from_primary:
+                for combo in missing_from_primary:
+                    sep_id = self._separate_identifier(function_identifier, combo)
+                    if self.is_stored(sep_id):
+                        sep_result = self._load_entry(sep_id)
+                        if sep_result is not None:
+                            probe = sep_result if not self._sub_fields \
+                                else getattr(sep_result, next(iter(vars(sep_result))))
+                            if len(self.filter_coords({k: [v] for k, v in combo.items()}, probe)) == 0:
+                                cached_separate.append(sep_result)
+                                continue
+                    still_missing.append(combo)
+            else:
+                still_missing = missing_from_primary
+
+            reduced_call_args = None
+            if stored_result is not None and not still_missing:
+                log_outcome(self._logger, 'hit', function_identifier)
+            elif not enabled:
+                log_outcome(self._logger, 'disabled', function_identifier)
+                reduced_call_args = call_args
+            elif stored_result is not None or cached_separate:
+                non_variable_call_args = {key: value for key, value in call_args.items()
+                                          if key not in self._combine_fields}
+                grouped_missing = {
+                    key: list(dict.fromkeys(values))
+                    for key, values in self._combine_call_args(still_missing).items()
+                }
+                missing_call_args = {self._combine_fields_inverse[key]: self._map_field_values_inverse(key, value)
+                                     for key, value in grouped_missing.items()}
+                reduced_call_args = {**non_variable_call_args, **missing_call_args}
+                self._logger.debug(f"Computing missing: {reduced_call_args}")
+                # values, not keys: missing_call_args has been remapped to
+                # {outer_arg: values}, so sorted() would report the arg name.
+                _missing = sorted(str(value) for values in missing_call_args.values()
+                                  for value in np.atleast_1d(values))
+                log_outcome(self._logger, 'partial', function_identifier,
+                            detail=f" missing={_missing}")
+            else:
+                log_outcome(self._logger, 'miss', function_identifier)
+                reduced_call_args = call_args
+
+            computed_result = None
+            merged_primary = None
+            if reduced_call_args is not None:
                 if cached_only(function_identifier):
                     raise NotCachedError(f"The following arguments for '{function_identifier}' "
                                          f"are not stored: {reduced_call_args}")
                 self._logger.debug(f"Running function: {function_identifier}")
-                if stored_result is None:  # nothing loaded => not a partial
-                    log_outcome(self._logger,
-                                'miss' if is_enabled(function_identifier) else 'disabled',
-                                function_identifier)
-                # run function if some args are uncomputed
-                result = function(**reduced_call_args)
-                if stored_result is not None:
-                    result = self.merge_results(stored_result, result)
-                # only save if new results
-                if is_enabled(function_identifier):
-                    self._logger.debug("Saving to storage: {}".format(function_identifier))
-                    self.save(result, function_identifier)
+                computed_result = function(**reduced_call_args)
+                if enabled:
+                    if stored_result is None:
+                        self._logger.debug("Saving to storage: {}".format(function_identifier))
+                        self.save(computed_result, function_identifier)
+                    elif self._results_compatible(stored_result, computed_result):
+                        merged_primary = self.merge_results(stored_result, computed_result)
+                        self._logger.debug("Saving to storage: {}".format(function_identifier))
+                        self.save(merged_primary, function_identifier)
+                    else:
+                        self._logger.debug(
+                            "Coordinate scheme mismatch for %s; storing %d entry(ies) separately",
+                            function_identifier, len(still_missing))
+                        self._save_separate_combinations(computed_result, function_identifier, still_missing)
+
+            if merged_primary is not None and not cached_separate:
+                result = merged_primary
+            elif stored_result is not None and not still_missing and not cached_separate:
+                result = stored_result
+            elif stored_result is None and not cached_separate:
+                result = computed_result
+            else:
+                pieces = []
+                if present_in_primary:
+                    present_call_args = {
+                        key: list(dict.fromkeys(values))
+                        for key, values in self._combine_call_args(present_in_primary).items()
+                    }
+                    primary_piece = copy.copy(stored_result) if self._sub_fields else stored_result
+                    pieces.append(self.filter_callargs(primary_piece, present_call_args))
+                pieces.extend(cached_separate)
+                if computed_result is not None:
+                    pieces.append(computed_result)
+                result = self._merge_many(pieces)
+
             self.ensure_callargs_present(result, infile_call_args)
             result = self.filter_callargs(result, infile_call_args)
             return result
 
         return wrapper
+
+    def _load_entry(self, identifier: str):
+        try:
+            return self.load(identifier)
+        except _S3EntryUnavailable:
+            # Already logged by _s3_load. Fall through as a miss: the
+            # function runs, or cached-only mode raises NotCachedError.
+            return None
+
+    def _results_compatible(self, stored_result, new_result) -> bool:
+        if not self._sub_fields:
+            return _array_coord_scheme(stored_result) == _array_coord_scheme(new_result)
+        stored_fields = set(vars(stored_result))
+        new_fields = set(vars(new_result))
+        if stored_fields != new_fields:
+            return False
+        return all(
+            _array_coord_scheme(getattr(stored_result, field)) == _array_coord_scheme(getattr(new_result, field))
+            for field in stored_fields
+        )
+
+    def _describe_incompatibility(self, first, second) -> str:
+        if not self._sub_fields:
+            return _format_coord_scheme_diff(_array_coord_scheme(first), _array_coord_scheme(second))
+        first_fields = set(vars(first))
+        second_fields = set(vars(second))
+        if first_fields != second_fields:
+            return f"fields {sorted(first_fields)} vs {sorted(second_fields)}"
+        diffs = []
+        for field in sorted(first_fields):
+            s1 = _array_coord_scheme(getattr(first, field))
+            s2 = _array_coord_scheme(getattr(second, field))
+            if s1 != s2:
+                diffs.append(f"{field}: {_format_coord_scheme_diff(s1, s2)}")
+        return "; ".join(diffs) or "unknown difference"
+
+    def _separate_identifier(self, function_identifier: str, combination: dict) -> str:
+        suffix = ','.join(
+            f"{key}={str(combination[key]).replace('/', '_')}"
+            for key in sorted(combination)
+        )
+        return f"{function_identifier},{suffix}"
+
+    def _all_combinations(self, call_args: dict) -> list:
+        for value in call_args.values():
+            assert is_iterable(value)
+        return [dict(zip(call_args, values)) for values in itertools.product(*call_args.values())]
+
+    def _filter_single_combination(self, result, combination: dict):
+        if not self._sub_fields:
+            return self.filter_data(result, combination, single_value=True)
+        shallow = copy.copy(result)
+        for field in vars(result):
+            setattr(shallow, field, self.filter_data(getattr(result, field), combination, single_value=True))
+        return shallow
+
+    def _save_separate_combinations(self, result, function_identifier: str, combinations: list):
+        for combination in combinations:
+            piece = self._filter_single_combination(result, combination)
+            sep_id = self._separate_identifier(function_identifier, combination)
+            self._logger.debug("Saving incompatible scheme entry to storage: %s", sep_id)
+            self.save(piece, sep_id)
+
+    def _merge_many(self, results: list):
+        if len(results) == 1:
+            return results[0]
+        base = results[0]
+        for other in results[1:]:
+            if not self._results_compatible(base, other):
+                detail = self._describe_incompatibility(base, other)
+                raise ValueError(f"Cannot combine results with incompatible coordinate schemes ({detail})")
+        merged = base
+        for other in results[1:]:
+            merged = self.merge_results(merged, other)
+        return merged
+
+    def _split_present_and_missing_combinations(self, call_args, result):
+        probe = result if not self._sub_fields else getattr(result, next(iter(vars(result))))
+        present = []
+        missing = []
+        for combination in self._all_combinations(call_args):
+            combination_result = self.filter_data(probe, combination, single_value=True)
+            if combination_result.size == 0:
+                missing.append(combination)
+            else:
+                present.append(combination)
+        return present, missing
 
     def merge_results(self, stored_result, result):
         if not self._sub_fields:
