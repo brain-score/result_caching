@@ -173,14 +173,25 @@ class _DiskStorage(_Storage):
 
 
 def _netcdf_walk_coords(assembly):
-    """Yield (name, (dims, values)) for every coord, expanding MultiIndex levels."""
+    """Yield (name, (dims, values)) for every coord, expanding MultiIndex levels.
+
+    Each name is yielded once. Levels are found through the dimension's
+    `pd.MultiIndex` rather than `Variable.level_names`, which xarray removed in
+    2022.6. From that release on, MultiIndex levels are also coords in their
+    own right, so they are skipped when `coords.items()` reaches them.
+    """
+    seen = set()
     for name, values in assembly.coords.items():
-        is_index = name in assembly.dims
-        if is_index and values.variable.level_names:
-            for level in values.variable.level_names:
+        if name in seen:
+            continue
+        index = assembly.indexes.get(name) if name in assembly.dims else None
+        if isinstance(index, pd.MultiIndex):
+            for level in index.names:
                 level_values = assembly.coords[level]
+                seen.add(level)
                 yield level, (level_values.dims, level_values.values)
         else:
+            seen.add(name)
             yield name, (values.dims, values.values)
 
 
@@ -261,18 +272,7 @@ class _NetcdfStorage(_DiskStorage):
         """
         walks through coords and all levels, just like the `__repr__` function, yielding `(name, dims, values)`.
         """
-        coords = {}
-
-        for name, values in assembly.coords.items():
-            # partly borrowed from xarray.core.formatting#summarize_coord
-            is_index = name in assembly.dims
-            if is_index and values.variable.level_names:
-                for level in values.variable.level_names:
-                    level_values = assembly.coords[level]
-                    yield level, (level_values.dims, level_values.values)
-            else:
-                yield name, (values.dims, values.values)
-        return coords
+        yield from _netcdf_walk_coords(assembly)
 
 
 class _DictStorage(_DiskStorage):
@@ -607,7 +607,10 @@ class _XarrayStorage(_DiskStorage):
 
     def _merge_data_arrays(self, data_arrays):
         # https://stackoverflow.com/a/50125997/2225200
-        merged = xr.merge([similarity.rename('z') for similarity in data_arrays])['z'].rename(None)
+        # join/compat spelled out: these are today's defaults, which xarray is changing
+        # (join -> 'exact' would refuse to merge results for different call args)
+        merged = xr.merge([similarity.rename('z') for similarity in data_arrays],
+                          join='outer', compat='no_conflicts')['z'].rename(None)
         # ensure same class
         return type(data_arrays[0])(merged)
 
@@ -669,12 +672,11 @@ class _XarrayStorage(_DiskStorage):
     def _build_sort_array(self, coord, coord_value, data):
         dims = data[coord].dims
         assert len(dims) == 1
-        if isinstance(coord_value, tuple):
-            coord_value = list(coord_value)
-        s = xr.DataArray(list(range(len(coord_value))), [(coord, coord_value)])
-        if dims[0] == coord:
-            return s
-        return s.stack(**{dims[0]: [coord]})
+        # A plain positional key along the coord's dimension, without an index of
+        # its own: on xarray>=2022.6 a stacked key gets a one-level MultiIndex
+        # that cannot be aligned with the data's (multi-level) dimension index.
+        order = {value: position for position, value in enumerate(coord_value)}
+        return xr.DataArray([order[value] for value in data[coord].values], dims=dims)
 
 
     # --- S3 backend -------------------------------------------------------
