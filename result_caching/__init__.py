@@ -607,7 +607,10 @@ class _XarrayStorage(_DiskStorage):
 
     def _merge_data_arrays(self, data_arrays):
         # https://stackoverflow.com/a/50125997/2225200
-        merged = xr.merge([similarity.rename('z') for similarity in data_arrays])['z'].rename(None)
+        # join/compat spelled out: these are today's defaults, which xarray is changing
+        # (join -> 'exact' would refuse to merge results for different call args)
+        merged = xr.merge([similarity.rename('z') for similarity in data_arrays],
+                          join='outer', compat='no_conflicts')['z'].rename(None)
         # ensure same class
         return type(data_arrays[0])(merged)
 
