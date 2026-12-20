@@ -146,6 +146,29 @@ class TestXarrayStore:
             combined = func([1, 2])
             np.testing.assert_array_equal(combined, [1, 2])
 
+    def test_combined_field_is_multiindex_level(self):
+        """Several layers requested at once, where `layer` is a level of the `neuroid`
+        MultiIndex (as in brainscore_vision activations). On xarray>=2022.6 the sort key
+        used to get its own one-level MultiIndex and failed to align with `neuroid`."""
+        with tempfile.TemporaryDirectory() as storage_dir:
+            os.environ['RESULTCACHING_HOME'] = storage_dir
+
+            @store_xarray(identifier_ignore=['layers'], combine_fields={'layers': 'layer'})
+            def func(layers):
+                neuroid_ids = [f'{layer}.{unit}' for layer in layers for unit in range(2)]
+                layer_values = [layer for layer in layers for _ in range(2)]
+                values = [[ord(layer) * 10 + unit for layer in layers for unit in range(2)]]
+                return xr.DataArray(values, coords={'presentation': [0],
+                                                    'neuroid_id': ('neuroid', neuroid_ids),
+                                                    'layer': ('neuroid', layer_values)},
+                                    dims=['presentation', 'neuroid']).set_index(neuroid=['neuroid_id', 'layer'])
+
+            func(['a'])  # store one layer first so that the second call has to combine
+            result = func(['b', 'a'])
+            assert list(result['layer'].values) == ['b', 'b', 'a', 'a']
+            np.testing.assert_array_equal(result.values, [[980, 981, 970, 971]])
+            assert list(result.sel(layer='a').values.flatten()) == [970, 971]
+
 
 class TestStore:
     # storage_configuration (i.e. `os.environ['RESULTCACHING_HOME'] = ...`) is tested implicitly in other tests.
